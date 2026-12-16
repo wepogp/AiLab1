@@ -1,5 +1,5 @@
 --[[
-	DexAI v1.2 — автономный ИИ-агент с чат-интерфейсом (Dex REContinued скрыт)
+	DexAI v1.3 — автономный ИИ-агент с чат-интерфейсом (Dex REContinued скрыт)
 
 	Что делает:
 	  1. Загружает Dex (out.lua) в фоне и захватывает его объект Main (getgenv().Dex).
@@ -26,7 +26,7 @@ local CONFIG_DEFAULTS = {
 	model = "aimlapi/deepseek-v4.1-flash-1214-uncensored",
 	auto_run = false,
 	out_dir = "DexAI/scripts",
-	max_steps = 30,
+	max_steps = 0, -- 0 = без лимита шагов
 }
 
 local HttpService = game:GetService("HttpService")
@@ -141,6 +141,8 @@ local function loadConfig()
 				for k, v in pairs(data) do
 					if cfg[k] ~= nil then cfg[k] = v end
 				end
+				-- миграция со старого дефолта 30 шагов на безлимит
+				if tonumber(cfg.max_steps) == 30 then cfg.max_steps = 0 end
 			end
 		end
 	end
@@ -1046,7 +1048,7 @@ SCRIPT RULES (mobile executors)
 - Test critical pieces with run_code when feasible (a single remote:FireServer with task.wait is fine).
 
 EFFICIENCY
-- You have limited steps: be decisive and efficient. Do not repeat identical calls. Keep outputs small.
+- Be decisive and efficient. Do not repeat identical calls. Keep outputs small.
 - When done: call save_script with a clear file name (e.g. "autofarm_coins") and the FULL final code, then reply with a short summary in the user's language (what it does, how to use/stop it).
 ]]
 
@@ -1134,13 +1136,20 @@ local function runAgent(userTask, opts)
 	}
 	local lastSaved = nil
 	local ok, err = pcall(function()
-		local maxSteps = tonumber(cfg.max_steps) or 30
-		for step = 1, maxSteps do
+		local maxSteps = tonumber(cfg.max_steps) or 0
+		local step = 0
+		while true do
+			step += 1
+			if maxSteps > 0 and step > maxSteps then
+				log("Достигнут лимит шагов: " .. tostring(maxSteps))
+				break
+			end
 			if stopRequested then
 				log("Остановлено пользователем (шаг " .. tostring(step) .. ")")
 				break
 			end
-			setStatus("Шаг " .. tostring(step) .. "/" .. tostring(maxSteps) .. " · запрос к LLM…", "busy")
+			local stepLabel = maxSteps > 0 and ("Шаг " .. tostring(step) .. "/" .. tostring(maxSteps)) or ("Шаг " .. tostring(step))
+			setStatus(stepLabel .. " · запрос к LLM…", "busy")
 			local data, lerr = callLLM(messages, TOOLS, cfg)
 			if not data then error("LLM: " .. tostring(lerr)) end
 			local choice = data.choices[1]
@@ -1716,7 +1725,7 @@ local function buildUI(cfg)
 		AutoButtonColor = true,
 	}, sBody)
 	corner(saveBtn, 10)
-	make("TextLabel", { Size = UDim2.new(1, 0, 0, 44), Position = UDim2.new(0, 0, 0, 340), BackgroundTransparency = 1, Text = "DexAI v1.2 · интерфейс Dex скрыт, но его API и инструменты работают\nСкрипты сохраняются в DexAI/scripts/", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center }, sBody)
+	make("TextLabel", { Size = UDim2.new(1, 0, 0, 44), Position = UDim2.new(0, 0, 0, 340), BackgroundTransparency = 1, Text = "DexAI v1.3 · интерфейс Dex скрыт, но его API и инструменты работают\nСкрипты сохраняются в DexAI/scripts/", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center }, sBody)
 
 	local function applyFields()
 		cfg.api_key = keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
@@ -1891,6 +1900,6 @@ local publicAPI = {
 	tools = ToolImpl,
 	getDex = function() return Dex end,
 	config = currentCfg,
-	version = "1.2",
+	version = "1.3",
 }
 if getgenv then getgenv().DexAI = publicAPI end
