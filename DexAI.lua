@@ -1,5 +1,5 @@
 --[[
-	DexAI v1.3 — автономный ИИ-агент с чат-интерфейсом (Dex REContinued скрыт)
+	DexAI v1.4 — автономный ИИ-агент с чат-интерфейсом и памятью диалога (Dex REContinued скрыт)
 
 	Что делает:
 	  1. Загружает Dex (out.lua) в фоне и захватывает его объект Main (getgenv().Dex).
@@ -14,6 +14,8 @@
 	  Вставь этот файл в исполнитель (Delta, Arceus X, Hydrogen, Codex и т.д.) или:
 	    loadstring(game:HttpGet("<ссылка на DexAI.lua>"))()
 	  В открывшемся чате нажми ⚙, вставь API-ключ, сохрани и напиши задачу в поле ввода.
+	  ИИ помнит контекст диалога: после завершения задачи можно задавать уточняющие вопросы.
+	  Кнопка ＋ в шапке начинает новый чат (сбрасывает контекст).
 	  Настройки сохраняются в DexAI/config.json. Скрипты сохраняются в DexAI/scripts/.
 	  Программный вызов: getgenv().DexAI.ask("автофарм монет")
 --]]
@@ -44,6 +46,7 @@ local statusLabel = nil
 local statusDot = nil
 local pendingLogs = {}
 local currentCfg = nil
+local conversation = nil
 local ui = {
 	addUser = nil,
 	addAssistant = nil,
@@ -1050,6 +1053,11 @@ SCRIPT RULES (mobile executors)
 EFFICIENCY
 - Be decisive and efficient. Do not repeat identical calls. Keep outputs small.
 - When done: call save_script with a clear file name (e.g. "autofarm_coins") and the FULL final code, then reply with a short summary in the user's language (what it does, how to use/stop it).
+
+DIALOG CONTEXT
+- This is a multi-turn conversation. You remember all earlier user messages, your research, tool results, saved scripts and replies.
+- If the user asks a follow-up question (e.g. "почему не работает", "добавь X", "что ты сделал", "запусти ещё раз"), use the existing context and answer or modify the script directly. Do not repeat full game research unless the new request requires it.
+- If the user asks an informational question (not a scripting task), just answer clearly and concisely. Only call save_script when a script is actually needed/updated.
 ]]
 
 --===========================================================================
@@ -1112,6 +1120,36 @@ end
 --===========================================================================
 -- Агент
 --===========================================================================
+local function trimConversation()
+	if not conversation then return end
+	local LIMIT = 120000
+	local function charCount()
+		local n = 0
+		for i = 2, #conversation do
+			local m = conversation[i]
+			if type(m.content) == "string" then n += #m.content end
+			if type(m.tool_calls) == "table" then
+				for _, tc in ipairs(m.tool_calls) do
+					local f = tc["function"] or tc
+					if type(f.arguments) == "string" then n += #f.arguments end
+				end
+			end
+		end
+		return n
+	end
+	while charCount() > LIMIT do
+		-- Режем только по границе пользовательского сообщения, чтобы не порвать пары assistant(tool_calls) -> tool
+		local cut = nil
+		for i = 3, #conversation do
+			if conversation[i].role == "user" then cut = i break end
+		end
+		if not cut then break end
+		for _ = 1, cut - 2 do
+			table.remove(conversation, 2)
+		end
+	end
+end
+
 local function runAgent(userTask, opts)
 	if running then return false, "Агент уже работает" end
 	local cfg = opts or currentCfg
@@ -1125,15 +1163,16 @@ local function runAgent(userTask, opts)
 	end
 	running = true
 	stopRequested = false
-	if ui.resetChat then pcall(ui.resetChat) end
 	if ui.addUser then pcall(ui.addUser, userTask) end
 	if ui.setRunning then pcall(ui.setRunning, true) end
 	setStatus("Думаю…", "busy")
 
-	local messages = {
-		{ role = "system", content = SYSTEM_PROMPT },
-		{ role = "user", content = "TASK:\n" .. userTask },
-	}
+	if not conversation then
+		conversation = { { role = "system", content = SYSTEM_PROMPT } }
+	end
+	conversation[#conversation + 1] = { role = "user", content = tostring(userTask) }
+	trimConversation()
+	local messages = conversation
 	local lastSaved = nil
 	local ok, err = pcall(function()
 		local maxSteps = tonumber(cfg.max_steps) or 0
@@ -1150,6 +1189,7 @@ local function runAgent(userTask, opts)
 			end
 			local stepLabel = maxSteps > 0 and ("Шаг " .. tostring(step) .. "/" .. tostring(maxSteps)) or ("Шаг " .. tostring(step))
 			setStatus(stepLabel .. " · запрос к LLM…", "busy")
+			trimConversation()
 			local data, lerr = callLLM(messages, TOOLS, cfg)
 			if not data then error("LLM: " .. tostring(lerr)) end
 			local choice = data.choices[1]
@@ -1172,47 +1212,55 @@ local function runAgent(userTask, opts)
 			end
 
 			for _, tc in ipairs(tcs) do
-				if stopRequested then break end
-				local fname, fargsRaw
-				if type(tc["function"]) == "table" then
-					fname = tc["function"].name
-					fargsRaw = tc["function"].arguments
+				if stopRequested then
+					-- Обязательно закрываем каждый tool_call ответом, иначе следующий запрос к LLM вернёт 400
+					messages[#messages + 1] = {
+						role = "tool",
+						tool_call_id = tc.id or "",
+						content = "Остановлено пользователем до выполнения инструмента.",
+					}
 				else
-					fname = tc.name
-					fargsRaw = tc.arguments
-				end
-				local args = {}
-				if type(fargsRaw) == "string" and fargsRaw ~= "" then
-					local okd, d = pcall(function() return HttpService:JSONDecode(fargsRaw) end)
-					if okd and type(d) == "table" then args = d else args = {} end
-				elseif type(fargsRaw) == "table" then
-					args = fargsRaw
-				end
-				if type(args) ~= "table" then args = {} end
+					local fname, fargsRaw
+					if type(tc["function"]) == "table" then
+						fname = tc["function"].name
+						fargsRaw = tc["function"].arguments
+					else
+						fname = tc.name
+						fargsRaw = tc.arguments
+					end
+					local args = {}
+					if type(fargsRaw) == "string" and fargsRaw ~= "" then
+						local okd, d = pcall(function() return HttpService:JSONDecode(fargsRaw) end)
+						if okd and type(d) == "table" then args = d else args = {} end
+					elseif type(fargsRaw) == "table" then
+						args = fargsRaw
+					end
+					if type(args) ~= "table" then args = {} end
 
-				local card = uiAddTool(fname, args)
-				setStatus("Инструмент: " .. tostring(fname) .. "…", "busy")
-				local okr, res = pcall(callTool, fname, args, cfg)
-				local result = okr and tostring(res) or ("Ошибка инструмента: " .. tostring(res))
-				if #result > 12000 then result = result:sub(1, 12000) .. "\n...[truncated]" end
+					local card = uiAddTool(fname, args)
+					setStatus("Инструмент: " .. tostring(fname) .. "…", "busy")
+					local okr, res = pcall(callTool, fname, args, cfg)
+					local result = okr and tostring(res) or ("Ошибка инструмента: " .. tostring(res))
+					if #result > 12000 then result = result:sub(1, 12000) .. "\n...[truncated]" end
 
-				if card then
-					local okc, cerr = pcall(card.finish, result, not okr)
-					if not okc then consoleOut("[DexAI] tool card error: " .. tostring(cerr)) end
-				end
-				consoleOut("[DexAI] -> " .. tostring(fname) .. " (" .. tostring(#result) .. " симв.)")
+					if card then
+						local okc, cerr = pcall(card.finish, result, not okr)
+						if not okc then consoleOut("[DexAI] tool card error: " .. tostring(cerr)) end
+					end
+					consoleOut("[DexAI] -> " .. tostring(fname) .. " (" .. tostring(#result) .. " симв.)")
 
-				if fname == "save_script" and okr then
-					local nm = tostring(args.name or "script")
-					if not nm:lower():match("%.lua$") then nm = nm .. ".lua" end
-					nm = nm:gsub("[\\/:%*%?\"<>|]", "_")
-					lastSaved = nm
+					if fname == "save_script" and okr then
+						local nm = tostring(args.name or "script")
+						if not nm:lower():match("%.lua$") then nm = nm .. ".lua" end
+						nm = nm:gsub("[\\/:%*%?\"<>|]", "_")
+						lastSaved = nm
+					end
+					messages[#messages + 1] = {
+						role = "tool",
+						tool_call_id = tc.id or "",
+						content = result,
+					}
 				end
-				messages[#messages + 1] = {
-					role = "tool",
-					tool_call_id = tc.id or "",
-					content = result,
-				}
 			end
 			task.wait(0.2)
 		end
@@ -1376,6 +1424,7 @@ local function buildUI(cfg)
 		corner(b, 8)
 		return b
 	end
+	local newChatBtn = iconButton("＋", -108)
 	local settingsBtn = iconButton("⚙", -74)
 	local collapseBtn = iconButton("–", -40)
 
@@ -1725,7 +1774,7 @@ local function buildUI(cfg)
 		AutoButtonColor = true,
 	}, sBody)
 	corner(saveBtn, 10)
-	make("TextLabel", { Size = UDim2.new(1, 0, 0, 44), Position = UDim2.new(0, 0, 0, 340), BackgroundTransparency = 1, Text = "DexAI v1.3 · интерфейс Dex скрыт, но его API и инструменты работают\nСкрипты сохраняются в DexAI/scripts/", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center }, sBody)
+	make("TextLabel", { Size = UDim2.new(1, 0, 0, 44), Position = UDim2.new(0, 0, 0, 340), BackgroundTransparency = 1, Text = "DexAI v1.4 · интерфейс Dex скрыт, но его API и инструменты работают\nСкрипты сохраняются в DexAI/scripts/", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center }, sBody)
 
 	local function applyFields()
 		cfg.api_key = keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
@@ -1787,6 +1836,19 @@ local function buildUI(cfg)
 			frame.Size = collapsed and UDim2.new(0, W, 0, 46) or UDim2.new(0, W, 0, H)
 			collapseBtn.Text = collapsed and "+" or "–"
 			refreshPages()
+		end)
+		if not ok then uiError("UI: " .. tostring(e)) end
+	end)
+
+	newChatBtn.MouseButton1Click:Connect(function()
+		local ok, e = pcall(function()
+			if running then
+				setStatus("Сначала останови агента (■)", "error")
+				return
+			end
+			conversation = nil
+			resetChat()
+			setStatus(Dex and "Новый чат · Dex скрыт" or "Новый чат", "ready")
 		end)
 		if not ok then uiError("UI: " .. tostring(e)) end
 	end)
@@ -1900,6 +1962,6 @@ local publicAPI = {
 	tools = ToolImpl,
 	getDex = function() return Dex end,
 	config = currentCfg,
-	version = "1.3",
+	version = "1.4",
 }
 if getgenv then getgenv().DexAI = publicAPI end
