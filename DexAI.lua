@@ -1,19 +1,19 @@
 --[[
-	DexAI v1.1 — автономный ИИ-агент, управляющий Dex (Dex REContinued)
+	DexAI v1.2 — автономный ИИ-агент с чат-интерфейсом (Dex REContinued скрыт)
 
 	Что делает:
-	  1. Загружает Dex (out.lua) и захватывает его объект Main (getgenv().Dex).
-	     Оригинальный out.lua не возвращает Main, поэтому к исходнику добавляется "return Main".
-	  2. Даёт ИИ (OpenAI-совместимый API: DeepSeek / OpenRouter / OpenAI и т.п.) инструменты
+	  1. Загружает Dex (out.lua) в фоне и захватывает его объект Main (getgenv().Dex).
+	     Родной интерфейс Dex отключается (интро, кнопка DexRE, окна), но API и инструменты работают.
+	  2. Даёт ИИ (OpenAI-совместимый API: AIML / DeepSeek / OpenRouter / OpenAI и т.п.) инструменты
 	     для исследования игры через Dex: дерево объектов, свойства, скрипты, декомпиляция,
 	     поиск ремоутов, выполнение кода.
-	  3. Ты вводишь задачу ("автофарм монет" и т.п.) -> агент сам исследует игру,
+	  3. Ты пишешь задачу в чат ("автофарм монет" и т.п.) -> агент сам исследует игру,
 	     пишет готовый Luau-скрипт, сохраняет его в DexAI/scripts/<name>.lua и (опционально) запускает.
 
 	Использование:
 	  Вставь этот файл в исполнитель (Delta, Arceus X, Hydrogen, Codex и т.д.) или:
 	    loadstring(game:HttpGet("<ссылка на DexAI.lua>"))()
-	  В открывшемся окне введи API-ключ, модель, задачу и нажми "Запустить".
+	  В открывшемся чате нажми ⚙, вставь API-ключ, сохрани и напиши задачу в поле ввода.
 	  Настройки сохраняются в DexAI/config.json. Скрипты сохраняются в DexAI/scripts/.
 	  Программный вызов: getgenv().DexAI.ask("автофарм монет")
 --]]
@@ -40,36 +40,69 @@ local Dex = nil
 local dexLoaded = false
 local running = false
 local stopRequested = false
-local logLabel = nil
-local logFrameRef = nil
 local statusLabel = nil
+local statusDot = nil
 local pendingLogs = {}
 local currentCfg = nil
+local ui = {
+	addUser = nil,
+	addAssistant = nil,
+	addTool = nil,
+	addSystem = nil,
+	addError = nil,
+	resetChat = nil,
+	setRunning = nil,
+	updateModel = nil,
+}
 local savedScripts = (getgenv and getgenv().DexAI_SavedScripts) or {}
 if getgenv then getgenv().DexAI_SavedScripts = savedScripts end
 
-local function log(msg)
-	local line = "[DexAI] " .. tostring(msg)
-	if logLabel then
-		local old = logLabel.Text
-		if #old > 14000 then old = old:sub(#old - 10000) end
-		logLabel.Text = (old == "" and line or (old .. "\n" .. line))
-		if logFrameRef then
-			task.defer(function()
-				pcall(function()
-					logFrameRef.CanvasPosition = Vector2.new(0, math.max(0, logLabel.AbsoluteSize.Y))
-				end)
-			end)
-		end
-	else
-		pendingLogs[#pendingLogs + 1] = line
-		if #pendingLogs > 500 then table.remove(pendingLogs, 1) end
-	end
-	if rconsoleprint then pcall(rconsoleprint, line .. "\n") end
+local function consoleOut(line)
+	if rconsoleprint then pcall(rconsoleprint, tostring(line) .. "\n") end
 end
 
-local function setStatus(text)
-	if statusLabel then statusLabel.Text = text end
+local function log(msg)
+	local text = tostring(msg)
+	consoleOut("[DexAI] " .. text)
+	if ui.addSystem then
+		pcall(ui.addSystem, text)
+	else
+		pendingLogs[#pendingLogs + 1] = text
+		if #pendingLogs > 200 then table.remove(pendingLogs, 1) end
+	end
+end
+
+local function uiError(text)
+	consoleOut("[DexAI] ERROR: " .. tostring(text))
+	if ui.addError then
+		pcall(ui.addError, tostring(text))
+	else
+		pendingLogs[#pendingLogs + 1] = tostring(text)
+		if #pendingLogs > 200 then table.remove(pendingLogs, 1) end
+	end
+end
+
+local function uiAddTool(fname, args)
+	if ui.addTool then
+		local ok, card = pcall(ui.addTool, fname, args)
+		if ok then return card end
+		consoleOut("[DexAI] UI addTool error: " .. tostring(card))
+	end
+	return nil
+end
+
+local STATUS_COLORS = {
+	busy = Color3.fromRGB(245, 196, 81),
+	ready = Color3.fromRGB(61, 220, 151),
+	error = Color3.fromRGB(255, 107, 107),
+	idle = Color3.fromRGB(124, 140, 255),
+}
+
+local function setStatus(text, state)
+	if statusLabel then statusLabel.Text = tostring(text) end
+	if statusDot then
+		statusDot.BackgroundColor3 = STATUS_COLORS[state or "ready"] or STATUS_COLORS.ready
+	end
 end
 
 --===========================================================================
@@ -140,6 +173,40 @@ local function loadDex()
 		if type(src) ~= "string" or #src < 1000 then
 			error("не удалось скачать исходник Dex")
 		end
+
+		-- DexAI: полностью скрываем родной интерфейс Dex, оставляя его API и модули работать.
+		-- 1) После загрузки модуля Lib отключаем Lib.ShowGui — ни одно окно Dex не попадёт на экран.
+		local libMarker = 'Lib = Main.LoadModule("Lib")'
+		local li = src:find(libMarker, 1, true)
+		if li then
+			local inject = 'Lib = Main.LoadModule("Lib"); if Lib then Lib.ShowGui = function() end end'
+			src = src:sub(1, li - 1) .. inject .. src:sub(li + #libMarker)
+		end
+		-- 2) Перед запуском Main.Init() подменяем Intro и Main.ShowGui на заглушки.
+		local initCall = "Main.Init()"
+		local ii = nil
+		local from = 1
+		while true do
+			local a, b = src:find(initCall, from, true)
+			if not a then break end
+			ii = a
+			from = b + 1
+		end
+		if ii then
+			local prelude = [[
+-- DexAI: родной интерфейс Dex отключён (работают только API и инструменты)
+do
+	local _dexaiNoop = function() end
+	local _dexaiDummyIntro = {}
+	function _dexaiDummyIntro:SetProgress() end
+	function _dexaiDummyIntro:Close() end
+	Main.CreateIntro = function() return _dexaiDummyIntro end
+	Main.ShowGui = _dexaiNoop
+end
+]]
+			src = src:sub(1, ii - 1) .. prelude .. src:sub(ii)
+		end
+
 		-- ВАЖНО: out.lua заканчивается на Main.Init() и НЕ возвращает Main.
 		-- Добавляем return Main, чтобы получить объект Dex наружу.
 		local fn, cerr = loadstring(src .. "\nreturn Main\n")
@@ -149,14 +216,32 @@ local function loadDex()
 
 	if ok and type(res) == "table" then
 		Dex = res
+		-- Страховка: если Dex успел создать GUI — скрываем/убираем их
+		pcall(function()
+			if res.MainGui then
+				pcall(function() res.MainGui.Enabled = false end)
+				pcall(function() res.MainGui:Destroy() end)
+			end
+			if type(res.Apps) == "table" then
+				for _, app in pairs(res.Apps) do
+					if type(app) == "table" and type(app.Window) == "table" and app.Window.Gui then
+						pcall(function() app.Window.Gui.Enabled = false end)
+					end
+				end
+			end
+		end)
 		if getgenv then getgenv().Dex = res end
 		pcall(function() _G.Dex = res end)
-		log("Dex " .. tostring(res.Version or "") .. " загружен, объект доступен как getgenv().Dex")
+		if not running then
+			setStatus("Готов · Dex скрыт", "ready")
+		end
 	else
-		log("Ошибка загрузки Dex: " .. tostring(res) .. " (инструменты продолжат работать без API-дампов Dex)")
+		uiError("Ошибка загрузки Dex: " .. tostring(res) .. " (инструменты продолжат работать без API-дампов Dex)")
+		if not running then
+			setStatus("Готов · без Dex", "error")
+		end
 	end
 	dexLoaded = true
-	setStatus(dexLoaded and (Dex and "Dex загружен. Введи задачу и нажми Запустить." or "Dex не загрузился, но агент работает.") or "Загрузка Dex...")
 	return Dex
 end
 
@@ -818,7 +903,7 @@ local function toolDexViewScript(args)
 	local ok, res = pcall(function()
 		Dex.Apps.ScriptViewer.ViewScript(obj)
 	end)
-	if ok then return "Скрипт открыт в окне Dex: " .. getPath(obj) end
+	if ok then return "Скрипт загружен в Dex ScriptViewer (интерфейс Dex скрыт): " .. getPath(obj) end
 	return "Не удалось открыть в Dex: " .. tostring(res)
 end
 
@@ -925,7 +1010,7 @@ local TOOLS = {
 	toolDef("run_saved_script", "Запустить сохранённый скрипт в отдельном потоке (не блокирует агента).",
 		{ name = { type = "string", description = "Имя скрипта." } },
 		{ "name" }),
-	toolDef("dex_view_script", "Открыть скрипт в окне Dex для просмотра пользователем.",
+	toolDef("dex_view_script", "Загрузить скрипт в скрытый Dex ScriptViewer (декомпиляция/просмотр через Dex).",
 		{ path = { type = "string", description = "Путь к скрипту." } },
 		{ "path" }),
 }
@@ -1029,7 +1114,7 @@ local function runAgent(userTask, opts)
 	if running then return false, "Агент уже работает" end
 	local cfg = opts or currentCfg
 	if not cfg.api_key or cfg.api_key == "" then
-		log("Не задан API key (поле API key или DexAI/config.json)")
+		log("Не задан API-ключ (открой ⚙ Настройки и вставь ключ)")
 		return false, "no api key"
 	end
 	if not userTask or userTask == "" then
@@ -1038,7 +1123,10 @@ local function runAgent(userTask, opts)
 	end
 	running = true
 	stopRequested = false
-	setStatus("Агент работает...")
+	if ui.resetChat then pcall(ui.resetChat) end
+	if ui.addUser then pcall(ui.addUser, userTask) end
+	if ui.setRunning then pcall(ui.setRunning, true) end
+	setStatus("Думаю…", "busy")
 
 	local messages = {
 		{ role = "system", content = SYSTEM_PROMPT },
@@ -1052,7 +1140,7 @@ local function runAgent(userTask, opts)
 				log("Остановлено пользователем (шаг " .. tostring(step) .. ")")
 				break
 			end
-			setStatus("Шаг " .. tostring(step) .. "/" .. tostring(maxSteps) .. ": запрос к LLM...")
+			setStatus("Шаг " .. tostring(step) .. "/" .. tostring(maxSteps) .. " · запрос к LLM…", "busy")
 			local data, lerr = callLLM(messages, TOOLS, cfg)
 			if not data then error("LLM: " .. tostring(lerr)) end
 			local choice = data.choices[1]
@@ -1062,7 +1150,11 @@ local function runAgent(userTask, opts)
 			messages[#messages + 1] = cleanMsg
 
 			if msg.content and msg.content ~= "" then
-				log("AI: " .. tostring(msg.content):sub(1, 500))
+				if ui.addAssistant then
+					pcall(ui.addAssistant, tostring(msg.content))
+				else
+					consoleOut("[DexAI] AI: " .. tostring(msg.content):sub(1, 500))
+				end
 			end
 
 			local tcs = msg.tool_calls
@@ -1089,9 +1181,17 @@ local function runAgent(userTask, opts)
 				end
 				if type(args) ~= "table" then args = {} end
 
+				local card = uiAddTool(fname, args)
+				setStatus("Инструмент: " .. tostring(fname) .. "…", "busy")
 				local okr, res = pcall(callTool, fname, args, cfg)
 				local result = okr and tostring(res) or ("Ошибка инструмента: " .. tostring(res))
 				if #result > 12000 then result = result:sub(1, 12000) .. "\n...[truncated]" end
+
+				if card then
+					local okc, cerr = pcall(card.finish, result, not okr)
+					if not okc then consoleOut("[DexAI] tool card error: " .. tostring(cerr)) end
+				end
+				consoleOut("[DexAI] -> " .. tostring(fname) .. " (" .. tostring(#result) .. " симв.)")
 
 				if fname == "save_script" and okr then
 					local nm = tostring(args.name or "script")
@@ -1099,7 +1199,6 @@ local function runAgent(userTask, opts)
 					nm = nm:gsub("[\\/:%*%?\"<>|]", "_")
 					lastSaved = nm
 				end
-				log("-> " .. tostring(fname) .. " (" .. tostring(#result) .. " симв.)")
 				messages[#messages + 1] = {
 					role = "tool",
 					tool_call_id = tc.id or "",
@@ -1115,7 +1214,7 @@ local function runAgent(userTask, opts)
 	end)
 
 	if not ok then
-		log("Ошибка агента: " .. tostring(err))
+		uiError("Ошибка агента: " .. tostring(err))
 	end
 
 	-- Авто-запуск сохранённого скрипта
@@ -1134,12 +1233,21 @@ local function runAgent(userTask, opts)
 	end
 
 	running = false
-	setStatus(lastSaved and ("Готово: " .. tostring(lastSaved)) or "Готово")
+	if ui.setRunning then pcall(ui.setRunning, false) end
+	if not ok then
+		setStatus("Ошибка — смотри чат", "error")
+	elseif stopRequested then
+		setStatus("Остановлено", "idle")
+	elseif lastSaved then
+		setStatus("Готово · " .. tostring(lastSaved), "ready")
+	else
+		setStatus("Готов", "ready")
+	end
 	return ok, ok and lastSaved or err
 end
 
 --===========================================================================
--- GUI
+-- GUI (чат в стиле Claude Code / OpenCode)
 --===========================================================================
 local function make(className, props, parent)
 	local obj = Instance.new(className)
@@ -1150,6 +1258,39 @@ local function make(className, props, parent)
 	end
 	if parent then pcall(function() obj.Parent = parent end) end
 	return obj
+end
+
+local COL = {
+	bg = Color3.fromRGB(11, 13, 18),
+	header = Color3.fromRGB(16, 19, 26),
+	surface = Color3.fromRGB(19, 23, 32),
+	surface2 = Color3.fromRGB(24, 30, 42),
+	border = Color3.fromRGB(36, 43, 58),
+	text = Color3.fromRGB(232, 237, 245),
+	textDim = Color3.fromRGB(145, 155, 172),
+	muted = Color3.fromRGB(98, 108, 126),
+	accent = Color3.fromRGB(124, 140, 255),
+	green = Color3.fromRGB(61, 220, 151),
+	yellow = Color3.fromRGB(245, 196, 81),
+	red = Color3.fromRGB(255, 107, 107),
+	codeBg = Color3.fromRGB(14, 17, 24),
+	userBg = Color3.fromRGB(21, 25, 38),
+}
+
+local function corner(obj, r)
+	return make("UICorner", { CornerRadius = UDim.new(0, r) }, obj)
+end
+
+local function border(obj, color, thickness)
+	return make("UIStroke", { Color = color or COL.border, Thickness = thickness or 1 }, obj)
+end
+
+local function shortModel(m)
+	m = tostring(m or "")
+	local tail = m:match("([^/]+)$") or m
+	if tail == "" then tail = "модель не задана" end
+	if #tail > 30 then tail = tail:sub(1, 28) .. "…" end
+	return tail
 end
 
 local function buildUI(cfg)
@@ -1174,205 +1315,514 @@ local function buildUI(cfg)
 	})
 	pcall(function() gui.Parent = parent end)
 
-	local W, H = 320, 430
+	local W, H = 360, 540
 	local frame = make("Frame", {
 		Name = "Main",
 		Size = UDim2.new(0, W, 0, H),
-		Position = UDim2.new(0, 8, 0, 36),
-		BackgroundColor3 = Color3.fromRGB(20, 22, 27),
+		Position = UDim2.new(0, 8, 0, 34),
+		BackgroundColor3 = COL.bg,
 		BorderSizePixel = 0,
 		Active = true,
 		ClipsDescendants = true,
 	}, gui)
-	make("UICorner", { CornerRadius = UDim.new(0, 12) }, frame)
-	make("UIStroke", { Color = Color3.fromRGB(52, 58, 72), Thickness = 1 }, frame)
+	corner(frame, 14)
+	border(frame, COL.border, 1)
 
-	-- адаптивный масштаб под маленькие экраны
 	local vp = Vector2.new(800, 450)
 	pcall(function()
 		local cam = workspace.CurrentCamera
 		if cam then vp = cam.ViewportSize end
 	end)
 	local uiScale = make("UIScale", {}, frame)
-	uiScale.Scale = math.clamp(math.min((vp.X - 16) / W, (vp.Y - 70) / H), 0.55, 1)
+	uiScale.Scale = math.clamp(math.min((vp.X - 16) / W, (vp.Y - 42) / H), 0.5, 1)
 
 	-- Шапка
-	local titleBar = make("Frame", {
-		Size = UDim2.new(1, 0, 0, 40),
-		BackgroundColor3 = Color3.fromRGB(26, 29, 36),
+	local header = make("Frame", {
+		Name = "Header",
+		Size = UDim2.new(1, 0, 0, 46),
+		BackgroundColor3 = COL.header,
 		BorderSizePixel = 0,
 	}, frame)
-	local dot = make("Frame", {
-		Size = UDim2.new(0, 7, 0, 7),
-		Position = UDim2.new(0, 12, 0, 16),
-		BackgroundColor3 = Color3.fromRGB(74, 222, 128),
-		BorderSizePixel = 0,
-	}, titleBar)
-	make("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
-	make("TextLabel", {
-		Size = UDim2.new(0, 180, 0, 18),
-		Position = UDim2.new(0, 26, 0, 4),
-		BackgroundTransparency = 1,
-		Text = "DexAI",
-		TextColor3 = Color3.fromRGB(245, 247, 250),
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.GothamBold,
-		TextSize = 15,
-	}, titleBar)
-	make("TextLabel", {
-		Size = UDim2.new(0, 180, 0, 12),
-		Position = UDim2.new(0, 26, 0, 21),
-		BackgroundTransparency = 1,
-		Text = "Dex agent for Roblox",
-		TextColor3 = Color3.fromRGB(126, 136, 154),
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.Gotham,
-		TextSize = 10,
-	}, titleBar)
+	make("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, 0), BackgroundColor3 = COL.border, BorderSizePixel = 0 }, header)
 
-	local collapseBtn = make("TextButton", {
-		Size = UDim2.new(0, 28, 0, 24),
-		Position = UDim2.new(1, -36, 0, 8),
-		BackgroundColor3 = Color3.fromRGB(38, 43, 54),
-		BorderSizePixel = 0,
-		Text = "–",
-		TextColor3 = Color3.fromRGB(220, 226, 235),
-		Font = Enum.Font.GothamBold,
-		TextSize = 15,
-		AutoButtonColor = true,
-	}, titleBar)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, collapseBtn)
+	local logo = make("Frame", { Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(0, 12, 0, 10), BackgroundColor3 = COL.accent, BorderSizePixel = 0 }, header)
+	corner(logo, 8)
+	make("TextLabel", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "D", TextColor3 = Color3.fromRGB(255, 255, 255), Font = Enum.Font.GothamBold, TextSize = 15 }, logo)
 
-	local body = make("Frame", {
-		Size = UDim2.new(1, -20, 1, -50),
-		Position = UDim2.new(0, 10, 0, 40),
-		BackgroundTransparency = 1,
-	}, frame)
+	make("TextLabel", { Size = UDim2.new(0, 200, 0, 20), Position = UDim2.new(0, 46, 0, 4), BackgroundTransparency = 1, Text = "DexAI", Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left }, header)
+	local modelChip = make("TextLabel", { Size = UDim2.new(1, -130, 0, 14), Position = UDim2.new(0, 46, 0, 24), BackgroundTransparency = 1, Text = shortModel(cfg.model), Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.textDim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, header)
 
-	local function label(text, y)
-		return make("TextLabel", {
-			Size = UDim2.new(1, 0, 0, 12),
-			Position = UDim2.new(0, 0, 0, y),
-			BackgroundTransparency = 1,
-			Text = text,
-			TextColor3 = Color3.fromRGB(132, 141, 158),
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Font = Enum.Font.Gotham,
-			TextSize = 10,
-		}, body)
-	end
-
-	local function input(placeholder, y, height, text, wrapped)
-		local tb = make("TextBox", {
-			Size = UDim2.new(1, 0, 0, height),
-			Position = UDim2.new(0, 0, 0, y),
-			BackgroundColor3 = Color3.fromRGB(12, 14, 18),
-			BorderSizePixel = 0,
-			Text = text or "",
-			PlaceholderText = placeholder,
-			PlaceholderColor3 = Color3.fromRGB(92, 101, 118),
-			TextColor3 = Color3.fromRGB(240, 243, 247),
-			TextSize = 13,
-			Font = Enum.Font.Gotham,
-			TextWrapped = wrapped == true,
-			ClearTextOnFocus = false,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextYAlignment = wrapped and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
-			MultiLine = wrapped == true,
-		}, body)
-		make("UICorner", { CornerRadius = UDim.new(0, 7) }, tb)
-		make("UIStroke", { Color = Color3.fromRGB(44, 50, 62), Thickness = 1 }, tb)
-		make("UIPadding", {
-			PaddingLeft = UDim.new(0, 8),
-			PaddingRight = UDim.new(0, 8),
-			PaddingTop = UDim.new(0, wrapped and 6 or 0),
-		}, tb)
-		return tb
-	end
-
-	label("Задача для ИИ", 0)
-	local taskBox = input("Например: автофарм монет, авто-сбор наград...", 13, 46, "", true)
-
-	label("API ключ (хранится только в меню)", 65)
-	local keyBox = input("Вставь API-ключ...", 78, 28, cfg.api_key, false)
-
-	label("Модель", 112)
-	local modelBox = input("model", 124, 26, cfg.model, false)
-
-	label("Base URL", 156)
-	local urlBox = input("https://api.aimlapi.com/v1", 168, 26, cfg.base_url, false)
-
-	local function button(text, xScale, xOff, wScale, wOff, bg)
+	local function iconButton(text, xOff)
 		local b = make("TextButton", {
-			Size = UDim2.new(wScale, wOff, 0, 30),
-			Position = UDim2.new(xScale, xOff, 0, 202),
-			BackgroundColor3 = bg,
+			Size = UDim2.new(0, 30, 0, 30),
+			Position = UDim2.new(1, xOff, 0, 8),
+			BackgroundColor3 = COL.surface,
 			BorderSizePixel = 0,
 			Text = text,
-			TextColor3 = Color3.fromRGB(245, 247, 250),
+			TextColor3 = COL.textDim,
 			Font = Enum.Font.GothamBold,
-			TextSize = 12,
+			TextSize = 16,
 			AutoButtonColor = true,
-		}, body)
-		make("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+		}, header)
+		corner(b, 8)
 		return b
 	end
+	local settingsBtn = iconButton("⚙", -74)
+	local collapseBtn = iconButton("–", -40)
 
-	local autoBtn = button("Авто: " .. (cfg.auto_run and "ВКЛ" or "ВЫКЛ"), 0, 0, 0.30, -2,
-		cfg.auto_run and Color3.fromRGB(37, 110, 82) or Color3.fromRGB(38, 43, 54))
-	local startBtn = button("Запустить", 0.30, 1, 0.36, -2, Color3.fromRGB(37, 150, 98))
-	local stopBtn = button("Стоп", 0.68, 2, 0.32, -2, Color3.fromRGB(155, 58, 58))
+	-- Строка статуса
+	local statusBar = make("Frame", { Size = UDim2.new(1, 0, 0, 22), Position = UDim2.new(0, 0, 0, 46), BackgroundColor3 = COL.bg, BorderSizePixel = 0 }, frame)
+	local statusDotObj = make("Frame", { Size = UDim2.new(0, 7, 0, 7), Position = UDim2.new(0, 14, 0, 8), BackgroundColor3 = COL.yellow, BorderSizePixel = 0 }, statusBar)
+	corner(statusDotObj, 999)
+	statusDot = statusDotObj
+	local statusLabelObj = make("TextLabel", { Size = UDim2.new(1, -42, 1, 0), Position = UDim2.new(0, 27, 0, 0), BackgroundTransparency = 1, Text = "Загрузка…", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COL.textDim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, statusBar)
+	statusLabel = statusLabelObj
 
-	local status = make("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 14),
-		Position = UDim2.new(0, 0, 0, 239),
+	-- Страница чата
+	local chatPage = make("Frame", { Name = "ChatPage", Size = UDim2.new(1, 0, 1, -68), Position = UDim2.new(0, 0, 0, 68), BackgroundTransparency = 1 }, frame)
+
+	local transcript = make("ScrollingFrame", {
+		Name = "Transcript",
+		Size = UDim2.new(1, 0, 1, -66),
+		Position = UDim2.new(0, 0, 0, 0),
 		BackgroundTransparency = 1,
-		Text = "Загрузка Dex...",
-		TextColor3 = Color3.fromRGB(176, 186, 202),
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.Gotham,
-		TextSize = 11,
-	}, body)
-	statusLabel = status
-
-	local logFrame = make("ScrollingFrame", {
-		Size = UDim2.new(1, 0, 1, -256),
-		Position = UDim2.new(0, 0, 0, 256),
-		BackgroundColor3 = Color3.fromRGB(10, 12, 16),
 		BorderSizePixel = 0,
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		ScrollBarThickness = 3,
-		ScrollBarImageColor3 = Color3.fromRGB(70, 80, 95),
+		ScrollBarImageColor3 = COL.border,
 		ScrollingDirection = Enum.ScrollingDirection.Y,
 		ClipsDescendants = true,
-	}, body)
-	make("UICorner", { CornerRadius = UDim.new(0, 8) }, logFrame)
-	make("UIStroke", { Color = Color3.fromRGB(36, 41, 52), Thickness = 1 }, logFrame)
+	}, chatPage)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, transcript)
+	local transcriptLayout = make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Left }, transcript)
 
-	local lbl = make("TextLabel", {
-		Size = UDim2.new(1, -16, 0, 0),
-		Position = UDim2.new(0, 8, 0, 6),
-		BackgroundTransparency = 1,
+	local msgOrder = 0
+	local welcomeFrame = nil
+	local function nextOrder()
+		msgOrder += 1
+		return msgOrder
+	end
+
+	local function scrollToBottom()
+		task.defer(function()
+			pcall(function()
+				local contentY = 0
+				local ok, sz = pcall(function() return transcriptLayout.AbsoluteContentSize end)
+				if ok and type(sz) == "table" and sz.Y then contentY = sz.Y end
+				if contentY <= 0 then contentY = 1e6 end
+				local viewH = transcript.AbsoluteSize and transcript.AbsoluteSize.Y or 0
+				transcript.CanvasPosition = Vector2.new(0, math.max(0, contentY - viewH + 12))
+			end)
+		end)
+	end
+
+	local function hideWelcome()
+		if welcomeFrame then welcomeFrame.Visible = false end
+	end
+
+	local function resetChat()
+		for _, child in ipairs(transcript:GetChildren()) do
+			if child ~= transcriptLayout then
+				pcall(function() child:Destroy() end)
+			end
+		end
+		msgOrder = 0
+		local welcome = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextOrder() }, transcript)
+		make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6), HorizontalAlignment = Enum.HorizontalAlignment.Center }, welcome)
+		local wlogo = make("Frame", { Size = UDim2.new(0, 42, 0, 42), BackgroundColor3 = COL.surface2, BorderSizePixel = 0, LayoutOrder = 1 }, welcome)
+		corner(wlogo, 12)
+		border(wlogo, COL.border, 1)
+		make("TextLabel", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "D", Font = Enum.Font.GothamBold, TextSize = 20, TextColor3 = COL.accent }, wlogo)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "DexAI", Font = Enum.Font.GothamBold, TextSize = 18, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 2 }, welcome)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "Опиши задачу — я исследую игру через Dex и напишу готовый скрипт.", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = COL.textDim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 3 }, welcome)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "Например: автофарм монет · авто-сбор наград · ESP · телепорт", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 4 }, welcome)
+		welcomeFrame = welcome
+		transcript.CanvasPosition = Vector2.new(0, 0)
+	end
+
+	local function addUserMessage(text)
+		hideWelcome()
+		local wrap = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = COL.userBg, BorderSizePixel = 0, LayoutOrder = nextOrder() }, transcript)
+		corner(wrap, 10)
+		border(wrap, COL.accent, 1)
+		make("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, wrap)
+		make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, wrap)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 12), BackgroundTransparency = 1, Text = "ВЫ", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = COL.accent, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1 }, wrap)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = tostring(text), Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = COL.text, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 2 }, wrap)
+		scrollToBottom()
+	end
+
+	local function addAssistantMessage(text)
+		text = tostring(text or "")
+		if text == "" then return end
+		hideWelcome()
+		local wrap = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextOrder() }, transcript)
+		make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 5) }, wrap)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 12), BackgroundTransparency = 1, Text = "DEXAI", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = COL.textDim, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1 }, wrap)
+
+		local lines = {}
+		for line in (text .. "\n"):gmatch("(.-)\n") do
+			lines[#lines + 1] = (line:gsub("\r$", ""))
+		end
+		local i = 1
+		local blockIdx = 0
+		while i <= #lines do
+			local line = lines[i]
+			if line:match("^%s*```") then
+				i += 1
+				local code = {}
+				while i <= #lines and not lines[i]:match("^%s*```") do
+					code[#code + 1] = lines[i]
+					i += 1
+				end
+				if i <= #lines then i += 1 end
+				blockIdx += 1
+				local codeLbl = make("TextLabel", {
+					Size = UDim2.new(1, 0, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					BackgroundColor3 = COL.codeBg,
+					BorderSizePixel = 0,
+					Text = table.concat(code, "\n"),
+					Font = Enum.Font.Code,
+					TextSize = 11,
+					TextColor3 = Color3.fromRGB(206, 218, 238),
+					TextWrapped = true,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Top,
+					LayoutOrder = 10 + blockIdx,
+				}, wrap)
+				corner(codeLbl, 8)
+				border(codeLbl, COL.border, 1)
+				make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, codeLbl)
+			else
+				local para = {}
+				while i <= #lines and not lines[i]:match("^%s*```") do
+					para[#para + 1] = lines[i]
+					i += 1
+				end
+				local paraText = table.concat(para, "\n"):gsub("^\n+", ""):gsub("\n+$", "")
+				if paraText ~= "" then
+					blockIdx += 1
+					make("TextLabel", {
+						Size = UDim2.new(1, 0, 0, 0),
+						AutomaticSize = Enum.AutomaticSize.Y,
+						BackgroundTransparency = 1,
+						Text = paraText,
+						Font = Enum.Font.Gotham,
+						TextSize = 13,
+						TextColor3 = COL.text,
+						TextWrapped = true,
+						TextXAlignment = Enum.TextXAlignment.Left,
+						LayoutOrder = 10 + blockIdx,
+					}, wrap)
+				end
+			end
+		end
+		scrollToBottom()
+	end
+
+	local function summarizeArgs(args)
+		if type(args) ~= "table" then return "" end
+		local parts = {}
+		for k, v in pairs(args) do
+			local vs
+			if type(v) == "string" then
+				vs = v:gsub("%s+", " ")
+				if #vs > 24 then vs = vs:sub(1, 22) .. "…" end
+				vs = '"' .. vs .. '"'
+			elseif type(v) == "table" then
+				local ok, enc = pcall(function() return HttpService:JSONEncode(v) end)
+				vs = ok and tostring(enc) or "{...}"
+				if #vs > 26 then vs = vs:sub(1, 24) .. "…" end
+			else
+				vs = tostring(v)
+			end
+			parts[#parts + 1] = tostring(k) .. "=" .. tostring(vs)
+		end
+		table.sort(parts)
+		local s = table.concat(parts, ", ")
+		if #s > 48 then s = s:sub(1, 46) .. "…" end
+		return s
+	end
+
+	local function addToolCall(fname, args)
+		hideWelcome()
+		local argsStr = summarizeArgs(args)
+		local card = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = COL.surface, BorderSizePixel = 0, LayoutOrder = nextOrder() }, transcript)
+		corner(card, 10)
+		border(card, COL.border, 1)
+		make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, card)
+		make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, card)
+
+		local headerRow = make("Frame", { Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Active = true, LayoutOrder = 1 }, card)
+		local titleText = "⚙ " .. tostring(fname) .. "(" .. argsStr .. ")"
+		make("TextLabel", { Size = UDim2.new(1, -86, 1, 0), BackgroundTransparency = 1, Text = titleText, Font = Enum.Font.Code, TextSize = 11, TextColor3 = COL.accent, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, headerRow)
+		local st = make("TextLabel", { Size = UDim2.new(0, 82, 1, 0), Position = UDim2.new(1, -82, 0, 0), BackgroundTransparency = 1, Text = "выполняется…", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.yellow, TextXAlignment = Enum.TextXAlignment.Right }, headerRow)
+		local detail = make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "", Font = Enum.Font.Code, TextSize = 10, TextColor3 = COL.textDim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Visible = false, LayoutOrder = 2 }, card)
+		headerRow.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				detail.Visible = not detail.Visible
+				scrollToBottom()
+			end
+		end)
+
+		local function finish(result, isError)
+			result = tostring(result or "")
+			local n = #result
+			st.Text = (isError and "ошибка · " or "готово · ") .. tostring(n) .. " симв."
+			st.TextColor3 = isError and COL.red or COL.green
+			local preview = result
+			if #preview > 1500 then preview = preview:sub(1, 1500) .. "\n…[ещё " .. tostring(#result - 1500) .. " симв.]" end
+			detail.Text = (argsStr ~= "" and ("аргументы: " .. argsStr .. "\n") or "") .. preview
+			scrollToBottom()
+		end
+		scrollToBottom()
+		return { finish = finish, frame = card }
+	end
+
+	local function addSystemMessage(text)
+		hideWelcome()
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = tostring(text), Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder() }, transcript)
+		scrollToBottom()
+	end
+
+	local function addErrorMessage(text)
+		hideWelcome()
+		local box = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Color3.fromRGB(38, 21, 25), BorderSizePixel = 0, LayoutOrder = nextOrder() }, transcript)
+		corner(box, 10)
+		border(box, Color3.fromRGB(110, 45, 55), 1)
+		make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, box)
+		make("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = tostring(text), Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = Color3.fromRGB(255, 160, 160), TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left }, box)
+		scrollToBottom()
+	end
+
+	-- Композер
+	local composer = make("Frame", { Size = UDim2.new(1, 0, 0, 58), Position = UDim2.new(0, 0, 1, -58), BackgroundColor3 = COL.bg, BorderSizePixel = 0 }, chatPage)
+	make("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 0, 0), BackgroundColor3 = COL.border, BorderSizePixel = 0 }, composer)
+	local inputBox = make("TextBox", {
+		Size = UDim2.new(1, -64, 1, -10),
+		Position = UDim2.new(0, 10, 0, 5),
+		BackgroundColor3 = COL.surface,
+		BorderSizePixel = 0,
 		Text = "",
-		TextColor3 = Color3.fromRGB(205, 213, 225),
+		PlaceholderText = "Опиши задачу или задай вопрос…",
+		PlaceholderColor3 = COL.muted,
+		TextColor3 = COL.text,
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Top,
 		TextWrapped = true,
-		AutomaticSize = Enum.AutomaticSize.Y,
-		Font = Enum.Font.Code,
-		TextSize = 11,
-	}, logFrame)
-	logLabel = lbl
-	logFrameRef = logFrame
-	if #pendingLogs > 0 then
-		lbl.Text = table.concat(pendingLogs, "\n")
-		pendingLogs = {}
+		ClearTextOnFocus = false,
+		MultiLine = true,
+	}, composer)
+	corner(inputBox, 12)
+	local inputStroke = border(inputBox, COL.border, 1)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 9), PaddingBottom = UDim.new(0, 8) }, inputBox)
+	inputBox.Focused:Connect(function()
+		pcall(function() inputStroke.Color = COL.accent end)
+	end)
+	inputBox.FocusLost:Connect(function()
+		pcall(function() inputStroke.Color = COL.border end)
+	end)
+
+	local sendBtn = make("TextButton", {
+		Size = UDim2.new(0, 40, 0, 40),
+		Position = UDim2.new(1, -50, 0, 9),
+		BackgroundColor3 = COL.accent,
+		BorderSizePixel = 0,
+		Text = "↑",
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		Font = Enum.Font.GothamBold,
+		TextSize = 21,
+		AutoButtonColor = true,
+	}, composer)
+	corner(sendBtn, 12)
+
+	-- Страница настроек
+	local settingsPage = make("Frame", { Name = "SettingsPage", Size = UDim2.new(1, 0, 1, -68), Position = UDim2.new(0, 0, 0, 68), BackgroundTransparency = 1, Visible = false }, frame)
+	local sBody = make("Frame", { Size = UDim2.new(1, -32, 1, -16), Position = UDim2.new(0, 16, 0, 10), BackgroundTransparency = 1 }, settingsPage)
+	make("TextLabel", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = "Настройки", Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left }, sBody)
+	make("TextLabel", { Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 0, 22), BackgroundTransparency = 1, Text = "Ключ и настройки хранятся локально в DexAI/config.json", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextXAlignment = Enum.TextXAlignment.Left }, sBody)
+
+	local function fieldLabel(text, y)
+		return make("TextLabel", { Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 0, y), BackgroundTransparency = 1, Text = text, Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = COL.muted, TextXAlignment = Enum.TextXAlignment.Left }, sBody)
+	end
+	local function fieldBox(placeholder, y, text, height)
+		local tb = make("TextBox", {
+			Size = UDim2.new(1, 0, 0, height or 32),
+			Position = UDim2.new(0, 0, 0, y),
+			BackgroundColor3 = COL.surface,
+			BorderSizePixel = 0,
+			Text = text or "",
+			PlaceholderText = placeholder,
+			PlaceholderColor3 = COL.muted,
+			TextColor3 = COL.text,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Center,
+			ClearTextOnFocus = false,
+		}, sBody)
+		corner(tb, 8)
+		border(tb, COL.border, 1)
+		make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, tb)
+		return tb
 	end
 
-	-- Перетаскивание за заголовок
+	fieldLabel("API-КЛЮЧ", 46)
+	local keyBox = fieldBox("Вставь API-ключ…", 62, cfg.api_key, 34)
+	fieldLabel("МОДЕЛЬ", 108)
+	local modelBox = fieldBox("model", 124, cfg.model, 32)
+	fieldLabel("BASE URL", 168)
+	local urlBox = fieldBox("https://api.aimlapi.com/v1", 184, cfg.base_url, 32)
+
+	-- Авто-запуск
+	local autoRow = make("Frame", { Size = UDim2.new(1, 0, 0, 40), Position = UDim2.new(0, 0, 0, 230), BackgroundColor3 = COL.surface, BorderSizePixel = 0 }, sBody)
+	corner(autoRow, 8)
+	border(autoRow, COL.border, 1)
+	make("TextLabel", { Size = UDim2.new(1, -76, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "Авто-запуск скрипта после создания", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COL.textDim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, autoRow)
+	local tempAuto = cfg.auto_run and true or false
+	local autoBtn = make("TextButton", { Size = UDim2.new(0, 52, 0, 26), Position = UDim2.new(1, -62, 0, 7), BackgroundColor3 = COL.surface2, BorderSizePixel = 0, Text = "ВЫКЛ", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = COL.textDim, AutoButtonColor = true }, autoRow)
+	corner(autoBtn, 8)
+	local function refreshAutoBtn()
+		if tempAuto then
+			autoBtn.Text = "ВКЛ"
+			autoBtn.BackgroundColor3 = Color3.fromRGB(30, 98, 74)
+			autoBtn.TextColor3 = COL.green
+		else
+			autoBtn.Text = "ВЫКЛ"
+			autoBtn.BackgroundColor3 = COL.surface2
+			autoBtn.TextColor3 = COL.textDim
+		end
+	end
+	refreshAutoBtn()
+
+	autoBtn.MouseButton1Click:Connect(function()
+		tempAuto = not tempAuto
+		pcall(refreshAutoBtn)
+	end)
+
+	local saveBtn = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 40),
+		Position = UDim2.new(0, 0, 0, 286),
+		BackgroundColor3 = COL.accent,
+		BorderSizePixel = 0,
+		Text = "Сохранить и закрыть",
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		AutoButtonColor = true,
+	}, sBody)
+	corner(saveBtn, 10)
+	make("TextLabel", { Size = UDim2.new(1, 0, 0, 44), Position = UDim2.new(0, 0, 0, 340), BackgroundTransparency = 1, Text = "DexAI v1.2 · интерфейс Dex скрыт, но его API и инструменты работают\nСкрипты сохраняются в DexAI/scripts/", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = COL.muted, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center }, sBody)
+
+	local function applyFields()
+		cfg.api_key = keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+		cfg.model = modelBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+		cfg.base_url = urlBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+		if cfg.model == "" then cfg.model = CONFIG_DEFAULTS.model end
+		if cfg.base_url == "" then cfg.base_url = CONFIG_DEFAULTS.base_url end
+		cfg.auto_run = tempAuto and true or false
+	end
+
+	local collapsed = false
+	local settingsOpen = false
+	local function refreshPages()
+		if collapsed then
+			statusBar.Visible = false
+			chatPage.Visible = false
+			settingsPage.Visible = false
+		else
+			statusBar.Visible = true
+			chatPage.Visible = not settingsOpen
+			settingsPage.Visible = settingsOpen
+		end
+	end
+	local function setSettingsVisible(v)
+		settingsOpen = v
+		if v then
+			keyBox.Text = cfg.api_key or ""
+			modelBox.Text = cfg.model or ""
+			urlBox.Text = cfg.base_url or ""
+			tempAuto = cfg.auto_run and true or false
+			refreshAutoBtn()
+		end
+		refreshPages()
+	end
+
+	settingsBtn.MouseButton1Click:Connect(function()
+		local ok, e = pcall(function()
+			setSettingsVisible(not settingsOpen)
+		end)
+		if not ok then uiError("UI: " .. tostring(e)) end
+	end)
+
+	saveBtn.MouseButton1Click:Connect(function()
+		local ok, e = pcall(function()
+			applyFields()
+			saveConfig(cfg)
+			if modelChip then modelChip.Text = shortModel(cfg.model) end
+			setSettingsVisible(false)
+			if not running then
+				setStatus(Dex and "Готов · Dex скрыт" or "Готов", "ready")
+			end
+		end)
+		if not ok then uiError("Ошибка сохранения настроек: " .. tostring(e)) end
+	end)
+
+	collapseBtn.MouseButton1Click:Connect(function()
+		local ok, e = pcall(function()
+			collapsed = not collapsed
+			frame.Size = collapsed and UDim2.new(0, W, 0, 46) or UDim2.new(0, W, 0, H)
+			collapseBtn.Text = collapsed and "+" or "–"
+			refreshPages()
+		end)
+		if not ok then uiError("UI: " .. tostring(e)) end
+	end)
+
+	-- Отправка / остановка
+	local function setRunningUI(isRunning)
+		if isRunning then
+			sendBtn.Text = "■"
+			sendBtn.BackgroundColor3 = Color3.fromRGB(178, 58, 66)
+		else
+			sendBtn.Text = "↑"
+			sendBtn.BackgroundColor3 = COL.accent
+		end
+	end
+
+	sendBtn.MouseButton1Click:Connect(function()
+		local ok, e = pcall(function()
+			if running then
+				stopRequested = true
+				setStatus("Останавливаю после текущего шага…", "busy")
+				return
+			end
+			local taskText = inputBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+			if taskText == "" then
+				setStatus("Введи задачу в поле ввода", "error")
+				return
+			end
+			if not cfg.api_key or cfg.api_key == "" then
+				setSettingsVisible(true)
+				setStatus("Укажи API-ключ в настройках", "error")
+				return
+			end
+			inputBox.Text = ""
+			task.spawn(function()
+				runAgent(taskText, cfg)
+			end)
+		end)
+		if not ok then
+			uiError("Ошибка запуска: " .. tostring(e))
+		end
+	end)
+
+	-- Перетаскивание за шапку
 	local dragging, dragStart, startPos
-	titleBar.InputBegan:Connect(function(input)
+	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
@@ -1382,7 +1832,7 @@ local function buildUI(cfg)
 			end)
 		end
 	end)
-	titleBar.InputChanged:Connect(function(input)
+	header.InputChanged:Connect(function(input)
 		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			local sc = uiScale.Scale or 1
@@ -1390,67 +1840,24 @@ local function buildUI(cfg)
 		end
 	end)
 
-	-- Свернуть/развернуть
-	local collapsed = false
-	collapseBtn.MouseButton1Click:Connect(function()
-		collapsed = not collapsed
-		body.Visible = not collapsed
-		frame.Size = collapsed and UDim2.new(0, W, 0, 40) or UDim2.new(0, W, 0, H)
-		collapseBtn.Text = collapsed and "+" or "–"
-	end)
-
-	local function applyFields()
-		cfg.api_key = keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-		cfg.model = modelBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-		cfg.base_url = urlBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-		if cfg.model == "" then cfg.model = CONFIG_DEFAULTS.model end
-		if cfg.base_url == "" then cfg.base_url = CONFIG_DEFAULTS.base_url end
+	-- Подключаем UI к агенту/логу
+	ui.addUser = addUserMessage
+	ui.addAssistant = addAssistantMessage
+	ui.addTool = addToolCall
+	ui.addSystem = addSystemMessage
+	ui.addError = addErrorMessage
+	ui.resetChat = resetChat
+	ui.setRunning = setRunningUI
+	ui.updateModel = function(m)
+		if modelChip then modelChip.Text = shortModel(m) end
 	end
 
-	autoBtn.MouseButton1Click:Connect(function()
-		local ok, e = pcall(function()
-			cfg.auto_run = not cfg.auto_run
-			autoBtn.Text = "Авто: " .. (cfg.auto_run and "ВКЛ" or "ВЫКЛ")
-			autoBtn.BackgroundColor3 = cfg.auto_run and Color3.fromRGB(37, 110, 82) or Color3.fromRGB(38, 43, 54)
-			applyFields()
-			saveConfig(cfg)
-		end)
-		if not ok then log("Ошибка: " .. tostring(e)) end
-	end)
-
-	startBtn.MouseButton1Click:Connect(function()
-		local ok, e = pcall(function()
-			applyFields()
-			saveConfig(cfg)
-			local taskText = taskBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-			if taskText == "" then
-				log("Введи задачу в поле «Задача для ИИ».")
-				return
-			end
-			if running then
-				log("Агент уже работает — дождись завершения или нажми Стоп.")
-				return
-			end
-			if not cfg.api_key or cfg.api_key == "" then
-				log("Укажи API-ключ в поле «API ключ».")
-				return
-			end
-			logLabel.Text = ""
-			log("=== Задача: " .. taskText)
-			task.spawn(function()
-				runAgent(taskText, cfg)
-			end)
-		end)
-		if not ok then log("Ошибка запуска: " .. tostring(e)) end
-	end)
-
-	stopBtn.MouseButton1Click:Connect(function()
-		if running then
-			stopRequested = true
-			log("Останавливаю после текущего шага...")
-		end
-	end)
-
+	resetChat()
+	if #pendingLogs > 0 then
+		for _, line in ipairs(pendingLogs) do addSystemMessage(line) end
+		pendingLogs = {}
+	end
+	scrollToBottom()
 	return gui
 end
 
@@ -1459,7 +1866,7 @@ end
 --===========================================================================
 currentCfg = loadConfig()
 buildUI(currentCfg)
-setStatus("Загрузка Dex...")
+setStatus("Загрузка Dex…", "busy")
 
 task.spawn(function()
 	task.wait(0.2)
@@ -1475,7 +1882,7 @@ local publicAPI = {
 			end
 		end
 		if not (opts and opts.api_key) and (not currentCfg.api_key or currentCfg.api_key == "") then
-			return false, "Не задан API key. Задай getgenv().DexAI_CONFIG = {api_key='...'} или введи в окне DexAI."
+			return false, "Не задан API-ключ. Введи его в ⚙ Настройки или задай getgenv().DexAI_CONFIG = {api_key='...'}."
 		end
 		return runAgent(userTask, currentCfg)
 	end,
@@ -1484,7 +1891,6 @@ local publicAPI = {
 	tools = ToolImpl,
 	getDex = function() return Dex end,
 	config = currentCfg,
-	version = "1.1",
+	version = "1.2",
 }
 if getgenv then getgenv().DexAI = publicAPI end
-log("DexAI загружен (v1.1). Жду загрузку Dex...")
